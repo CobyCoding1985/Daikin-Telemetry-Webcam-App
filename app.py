@@ -87,6 +87,27 @@ def table(df: pd.DataFrame, **kw) -> None:
     full_width(st.dataframe, df, hide_index=True, **kw)
 
 
+def pick_one(where, text: str, options: list, default=None, key: str = "", **kw):
+    """selectbox that never returns a column missing from the current session: the choice is
+    remembered by key, and reset to the default when the options change (other session/window)."""
+    options = list(options)
+    if not options:
+        return None
+    key = key or f"sel_{text}"
+    if key in st.session_state and st.session_state[key] not in options:
+        del st.session_state[key]
+    idx = options.index(default) if default in options else 0
+    return where.selectbox(text, options, index=idx, key=key, **kw)
+
+
+def pick_many(where, text: str, options: list, default: list, key: str, **kw) -> list:
+    options = list(options)
+    if key in st.session_state:
+        st.session_state[key] = [v for v in st.session_state[key] if v in options]
+        return where.multiselect(text, options, key=key, **kw)
+    return where.multiselect(text, options, default=[v for v in default if v in options], key=key, **kw)
+
+
 # ------------------------------------------------------------------------------- sidebar: data
 st.sidebar.title("Swift Telemetry")
 # Online (Streamlit Cloud) there are no local folders: start in Upload mode
@@ -123,7 +144,7 @@ if not sessions:
             "No data yet? Run `python make_demo_data.py --raw` and use the folder `demo`.")
     st.stop()
 
-name = st.sidebar.selectbox("Session", list(sessions))
+name = pick_one(st.sidebar, "Session", list(sessions), key="session_name")
 
 
 def get_bytes(src) -> bytes:
@@ -192,14 +213,13 @@ if _present("load_mean"):                    # sessions recorded before firmware
 if _present("batt_v"):
     TAB_NAMES.append("Battery")
 TAB_NAMES += ["Data quality"] + (["Spectrogram"] if raw is not None else []) + \
-    ["Instant", "Explore", "Compare", "Data & export"]
+    ["Explore", "Compare", "Data & export"]
 TABS = dict(zip(TAB_NAMES, st.tabs(TAB_NAMES)))
 tab_sum, tab_route, tab_video, tab_vib = TABS["Summary"], TABS["Route & speed"], TABS["Video"], TABS["Vibration"]
 tab_air, tab_struct, tab_env = TABS["Airspeed"], TABS["Structure"], TABS["Environment"]
 tab_load, tab_pow = TABS.get("Load cell"), TABS.get("Battery")
 tab_q, tab_spec, tab_exp, tab_cmp, tab_data = (TABS["Data quality"], TABS.get("Spectrogram"), TABS["Explore"],
                                                TABS["Compare"], TABS["Data & export"])
-tab_inst = TABS["Instant"]
 
 # ---- Summary
 with tab_sum:
@@ -253,11 +273,65 @@ with tab_sum:
         table(flatten(summary))
 
 # ---- Route & speed
+def instant_table(r: pd.Series) -> pd.DataFrame:
+    group_order = ["gps", "vibration", "structure", "air", "environment", "derived", "power", "quality", "other"]
+    rows = []
+    for c, v in r.items():
+        if c in ("time", "pi_time", "utc_time", "elapsed_min") or not pd.api.types.is_number(v) or pd.isna(v):
+            continue
+        spec = COLUMNS.get(c)
+        rows.append({"group": spec.group if spec else "other", "variable": spec.label if spec else c,
+                     "value": f"{float(v):.10g}", "unit": spec.unit if spec else "", "column": c})
+    t = pd.DataFrame(rows)
+    if t.empty:
+        return t
+    t["order"] = t["group"].map({g: i for i, g in enumerate(group_order)}).fillna(len(group_order))
+    return t.sort_values(["order", "column"]).drop(columns="order")
+
+
 with tab_route:
     color_opts = [c for c in ("speed_kmh", "airspeed_kmh", "wind_kmh", "vib_rms_total", "disp_total_mm", "res_level",
-                              "az_rms", "long_accel_ms2", "alt_m", "bme_temp") if c in df.columns]
-    color = st.selectbox("Colour route by", color_opts, format_func=label) if color_opts else "speed_kmh"
-    show(plots.fig_route(df, color=color, tiles=tiles))
+                              "ax_rms", "ay_rms", "az_rms", "long_accel_ms2", "alt_m", "bme_temp")
+                  if c in df.columns and df[c].notna().any()]
+    color = pick_one(st, "Colour route by", color_opts, "speed_kmh", key="route_color", format_func=label) \
+        or "speed_kmh"
+    # a click on the map selects one second: its row index travels in customdata
+    ev = st.session_state.get("route_map")
+    pts = []
+    if ev:
+        sel = ev.get("selection", {}) if isinstance(ev, dict) else getattr(ev, "selection", {})
+        pts = sel.get("points", []) if isinstance(sel, dict) else getattr(sel, "points", [])
+    pts = [p for p in pts if p.get("curve_number", 0) == 0]
+    if pts:
+        cd = pts[0].get("customdata")
+        k = cd[0] if isinstance(cd, (list, tuple)) else cd
+        if k is None and pts[0].get("point_index") is not None:
+            k = df.dropna(subset=["lat", "lon"]).index[int(pts[0]["point_index"])]
+        if k is not None:
+            st.session_state["route_pick"] = int(k)
+    picked = st.session_state.get("route_pick")
+    if picked is not None and picked not in df.index:
+        picked = None
+    full_width(st.plotly_chart, plots.fig_route(df, color=color, tiles=tiles, selected=picked),
+               config=PLOT_CFG, key="route_map", on_select="rerun", selection_mode="points")
+    if picked is None:
+        st.caption("Click a point of the route to see every value of that second.")
+    else:
+        r = df.loc[picked]
+        head = f"**Selected point: {r['time']:%Y-%m-%d %H:%M:%S}**"
+        if "part" in r and n_parts > 1:
+            head += f"  |  part {int(r['part'])}"
+        if part_starts is not None:
+            head += f"  |  recording time {df_t['time'].loc[picked]:%H:%M:%S}"
+        st.markdown(head)
+        m = st.columns(6)
+        for box, (c, fmt) in zip(m, (("speed_kmh", ".1f"), ("long_accel_ms2", "+.2f"), ("vib_rms_total", ".2f"),
+                                      ("disp_total_mm", ".2f"), ("res_level", ".0f"), ("alt_m", ".0f"))):
+            v = r.get(c)
+            box.metric(label(c), "--" if v is None or pd.isna(v) else format(v, fmt))
+        with st.expander("All values of this second", expanded=True):
+            table(instant_table(r), height=420)
+        st.markdown(f"[Open in Google Maps](https://www.google.com/maps?q={r['lat']:.6f},{r['lon']:.6f})")
     show(tfig(plots.fig_speed(df_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
@@ -485,64 +559,15 @@ if tab_spec is not None:              # only sessions recorded with SAVE_RAW = T
         fmax = b.slider("Max frequency (Hz)", 20, 256, 128)
         show(plots.fig_spectrogram(raw, axis, fmax=fmax))
 
-# ---- Instant: click a point -> every value of that second
-def instant_table(r: pd.Series) -> pd.DataFrame:
-    group_order = ["gps", "vibration", "structure", "air", "environment", "derived", "power", "quality", "other"]
-    rows = []
-    for c, v in r.items():
-        if c in ("time", "pi_time", "utc_time", "elapsed_min") or not pd.api.types.is_number(v) or pd.isna(v):
-            continue
-        spec = COLUMNS.get(c)
-        rows.append({"group": spec.group if spec else "other", "variable": spec.label if spec else c,
-                     "value": f"{float(v):.10g}", "unit": spec.unit if spec else "", "column": c})
-    t = pd.DataFrame(rows)
-    if t.empty:
-        return t
-    t["order"] = t["group"].map({g: i for i, g in enumerate(group_order)}).fillna(len(group_order))
-    return t.sort_values(["order", "column"]).drop(columns="order")
-
-
-with tab_inst:
-    if not len(df):
-        st.info("No data in the selected time window")
-    else:
-        ev = st.session_state.get("inst_chart")
-        pts = (ev.get("selection", {}).get("points", []) if isinstance(ev, dict)
-               else getattr(getattr(ev, "selection", None), "points", [])) if ev else []
-        sig = str(pts[0].get("x")) if pts else None
-        if sig and sig != st.session_state.get("inst_last"):       # a new click: move the slider there
-            st.session_state["inst_last"] = sig
-            k = int(df_t["time"].searchsorted(pd.Timestamp(pts[0]["x"])))
-            st.session_state["inst_pos"] = min(max(k, 0), len(df_t) - 1)
-        st.session_state["inst_pos"] = min(int(st.session_state.get("inst_pos", 0)), len(df_t) - 1)
-        num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and df[c].notna().any()]
-        a, b = st.columns([3, 2])
-        pos = a.slider("Second (or click a point in the chart)", 0, len(df_t) - 1, key="inst_pos")
-        show_cols = b.multiselect("Variables in the chart", num_cols, format_func=label,
-                                  default=[c for c in ("speed_kmh", "vib_rms_total", "disp_total_mm", "res_level")
-                                           if c in num_cols])
-        idx = df_t.index[pos]
-        fig = tfig(plots.fig_instant(df_t, show_cols, marker_time=df_t["time"].loc[idx]))
-        full_width(st.plotly_chart, fig, config=PLOT_CFG, key="inst_chart", on_select="rerun",
-                   selection_mode="points")
-        r = df.loc[idx]
-        head = f"**{r['time']:%Y-%m-%d %H:%M:%S}** (clock)"
-        if part_starts is not None:
-            head += f"  |  recording time {df_t['time'].loc[idx]:%H:%M:%S}"
-        if "part" in r and n_parts > 1:
-            head += f"  |  part {int(r['part'])}"
-        st.markdown(head)
-        if pd.notna(r.get("lat")) and pd.notna(r.get("lon")):
-            st.markdown(f"[Open this point in Google Maps](https://www.google.com/maps?q={r['lat']:.6f},{r['lon']:.6f})")
-        table(instant_table(r), height=520)
-
 # ---- Explore: any variable against any other
 with tab_exp:
     num = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and df[c].notna().any()]
     a, b, c3 = st.columns(3)
-    xcol = a.selectbox("X", ["time"] + num, format_func=lambda c: "time" if c == "time" else label(c))
-    ycol = b.selectbox("Y", num, index=num.index("speed_kmh") if "speed_kmh" in num else 0, format_func=label)
-    ccol = c3.selectbox("Colour", ["(none)"] + num, format_func=lambda c: c if c == "(none)" else label(c))
+    xcol = pick_one(a, "X", ["time"] + num, "time", key="exp_x",
+                    format_func=lambda c: "time" if c == "time" else label(c))
+    ycol = pick_one(b, "Y", num, "speed_kmh", key="exp_y", format_func=label)
+    ccol = pick_one(c3, "Colour", ["(none)"] + num, "(none)", key="exp_c",
+                    format_func=lambda c: c if c == "(none)" else label(c))
     dd = df.dropna(subset=[ycol])
     mk = dict(size=5, color=dd[ccol], colorscale="Turbo", showscale=True) if ccol != "(none)" else dict(size=5, color=plots.CYAN)
     fig = go.Figure(go.Scattergl(x=dd[xcol], y=dd[ycol], mode="markers" if xcol != "time" else "lines+markers", marker=mk))
@@ -553,9 +578,9 @@ with tab_exp:
 
 # ---- Compare sessions
 with tab_cmp:
-    pick = st.multiselect("Sessions to compare", list(sessions), default=[name])
-    var = st.selectbox("Variable", [c for c in COLUMNS if c in df_all.columns], format_func=label,
-                       index=[c for c in COLUMNS if c in df_all.columns].index("speed_kmh") if "speed_kmh" in df_all.columns else 0)
+    pick = pick_many(st, "Sessions to compare", list(sessions), [name], key="cmp_sessions")
+    var = pick_one(st, "Variable", [c for c in COLUMNS if c in df_all.columns], "speed_kmh", key="cmp_var",
+                   format_func=label)
     fig = go.Figure()
     rows = []
     for nm in pick:

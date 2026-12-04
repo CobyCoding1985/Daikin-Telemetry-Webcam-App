@@ -137,26 +137,40 @@ def fig_speed(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int 
     return _style(fig, "Speed and acceleration (red bands = missing data)", 520)
 
 
-def fig_route(df: pd.DataFrame, color: str = "speed_kmh", tiles: bool = True) -> go.Figure:
+def fig_route(df: pd.DataFrame, color: str = "speed_kmh", tiles: bool = True, selected=None) -> go.Figure:
+    """Route coloured by a variable. customdata = row index, so a click can select that second;
+    `selected` (a row index) is drawn as a large white marker."""
     if not _has(df, "lat", "lon"):
         return empty("No valid GPS positions in this session")
     d = df.dropna(subset=["lat", "lon"])
     c = d[color] if color in d.columns else None
     hover = d["time"].dt.strftime("%H:%M:%S") + "<br>" + d.get("speed_kmh", pd.Series(index=d.index)).round(1).astype(str) + " km/h"
+    if c is not None and color != "speed_kmh":
+        hover = hover + "<br>" + label(color) + ": " + c.round(3).astype(str)
     marker = dict(size=6, color=c, colorscale="Turbo", showscale=c is not None,
                   colorbar=dict(title=label(color), thickness=12))
+    cd = np.asarray(d.index)
+    sel = d.loc[[selected]] if selected is not None and selected in d.index else None
     if tiles and hasattr(go, "Scattermap"):
         fig = go.Figure(go.Scattermap(lat=d["lat"], lon=d["lon"], mode="markers", marker=marker,
-                                      text=hover, hoverinfo="text"))
+                                      text=hover, hoverinfo="text", customdata=cd))
+        if sel is not None:
+            fig.add_trace(go.Scattermap(lat=sel["lat"], lon=sel["lon"], mode="markers", hoverinfo="skip",
+                                        marker=dict(size=18, color="#ffffff"), showlegend=False))
         fig.update_layout(map=dict(style="open-street-map", zoom=13,
                                    center=dict(lat=d["lat"].mean(), lon=d["lon"].mean())))
     else:                                       # offline: plain x/y with equal metres per degree
         fig = go.Figure(go.Scatter(x=d["lon"], y=d["lat"], mode="markers", marker=marker,
-                                   text=hover, hoverinfo="text"))
+                                   text=hover, hoverinfo="text", customdata=cd))
+        if sel is not None:
+            fig.add_trace(go.Scatter(x=sel["lon"], y=sel["lat"], mode="markers", hoverinfo="skip",
+                                     marker=dict(size=16, color="#ffffff", line=dict(color=RED, width=3)),
+                                     showlegend=False))
         fig.update_yaxes(scaleanchor="x", scaleratio=1 / np.cos(np.radians(d["lat"].mean())), title_text="lat")
         fig.update_xaxes(title_text="lon")
     fig = _style(fig, f"Route coloured by {label(color)}", 560)
-    fig.update_layout(hovermode="closest", margin=dict(l=10, r=10, t=50, b=10))
+    fig.update_layout(hovermode="closest", margin=dict(l=10, r=10, t=50, b=10), showlegend=False,
+                      clickmode="event+select", uirevision="route")
     return fig
 
 
