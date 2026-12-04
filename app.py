@@ -154,12 +154,29 @@ with st.sidebar.expander("View", expanded=True):
     tmax = float(df_all["elapsed_min"].max()) if len(df_all) else 1.0
     t0, t1 = st.slider("Time window (min from start)", 0.0, max(tmax, 0.1), (0.0, max(tmax, 0.1)), 0.1)
     moving_only = st.checkbox("Only while moving (vibration charts)", False)
+    n_parts = int(res.meta.get("parts", 1) or 1)
+    rec_axis = st.checkbox("Join the parts: time axis without the pauses", False, disabled=n_parts < 2,
+                           help="Charts over time use RECORDING time (h:mm from the start) and the "
+                                "pause between parts is removed; a dashed line marks where each part "
+                                "starts. Clock times are not shown on this axis. Only for sessions "
+                                "made of several parts (column 'part').")
 
 df = df_all[(df_all["elapsed_min"] >= t0) & (df_all["elapsed_min"] <= t1)]
 gaps = res.gaps
 if len(df) and not gaps.empty:
     gaps = gaps[(gaps["end"] >= df["time"].iloc[0]) & (gaps["start"] <= df["time"].iloc[-1])]
 df_vib = df[df["speed_kmh"] > opt.moving_kmh] if moving_only and "speed_kmh" in df.columns else df
+
+# charts over time: clock time, or recording time with the pauses between parts removed
+if rec_axis and n_parts > 1 and len(df):
+    df_t, gaps_t, part_starts = plots.to_recording_time(df, gaps)
+    df_vib_t = plots.to_recording_time(df_vib, gaps)[0] if len(df_vib) else df_vib
+else:
+    df_t, gaps_t, part_starts, df_vib_t = df, gaps, None, df_vib
+
+
+def tfig(fig: go.Figure) -> go.Figure:
+    return plots.recording_axis(fig, part_starts) if part_starts is not None else fig
 
 # ------------------------------------------------------------------------------- header
 s = summary["session"]
@@ -226,7 +243,7 @@ with tab_route:
                               "az_rms", "long_accel_ms2", "alt_m", "bme_temp") if c in df.columns]
     color = st.selectbox("Colour route by", color_opts, format_func=label) if color_opts else "speed_kmh"
     show(plots.fig_route(df, color=color, tiles=tiles))
-    show(plots.fig_speed(df, gaps, smooth_s))
+    show(tfig(plots.fig_speed(df_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
         show(plots.fig_gg(df))
@@ -368,7 +385,7 @@ with tab_video:
 
 # ---- Vibration
 with tab_vib:
-    show(plots.fig_vibration(df_vib, gaps, smooth_s))
+    show(tfig(plots.fig_vibration(df_vib_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
         show(plots.fig_vib_vs_speed(df_vib))
@@ -378,7 +395,7 @@ with tab_vib:
 
 # ---- Airspeed (pitot)
 with tab_air:
-    show(plots.fig_airspeed(df, gaps, smooth_s))
+    show(tfig(plots.fig_airspeed(df_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
         show(plots.fig_dp_vs_q(df))
@@ -389,7 +406,7 @@ with tab_air:
 
 # ---- Structure (box support)
 with tab_struct:
-    show(plots.fig_structure(df, gaps, smooth_s))
+    show(tfig(plots.fig_structure(df_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
         show(plots.fig_freq_vs_speed(df, "az"))
@@ -407,14 +424,14 @@ with tab_struct:
 
 # ---- Environment
 with tab_env:
-    show(plots.fig_lines(df, ["bme_temp", "bme_hum", "bme_press", "air_density", "alt_m"],
-                         "Environment (BME280) and altitude", gaps, smooth_s))
+    show(tfig(plots.fig_lines(df_t, ["bme_temp", "bme_hum", "bme_press", "air_density", "alt_m"],
+                              "Environment (BME280) and altitude", gaps_t, smooth_s)))
 
 # ---- Data quality
 with tab_q:
     if "pi_undervolt" in df.columns and (df["pi_undervolt"] == 1).any():
         st.warning(f"Raspberry Pi under-voltage during {int((df['pi_undervolt'] == 1).sum())} s")
-    show(plots.fig_quality(df, gaps))
+    show(tfig(plots.fig_quality(df_t, gaps_t)))
 
 # ---- Spectrogram (the tab exists only when the session has a _raw.csv: SAVE_RAW = True on the Pi)
 if tab_spec is not None:

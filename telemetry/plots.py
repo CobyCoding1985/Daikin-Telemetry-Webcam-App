@@ -54,6 +54,56 @@ def smooth(s: pd.Series, window_s: int) -> pd.Series:
     return s if window_s <= 1 else s.rolling(window_s, center=True, min_periods=1).mean()
 
 
+REC_EPOCH = pd.Timestamp("1970-01-01")
+
+
+def to_recording_time(df: pd.DataFrame, gaps: pd.DataFrame):
+    """Time axis without the pauses between recording parts, for presentations.
+    Returns (df, missing-data gaps, part starts) with 'time' = recording time since the start
+    (shown as h:mm). Clock time is lost on this axis, so every part start is marked with a line.
+    Only pauses declared by the 'part' column are removed; missing data stays visible."""
+    is_pause = gaps["kind"].astype(str) != "missing data" if "kind" in gaps.columns else pd.Series(False, gaps.index)
+    pauses, missing = gaps[is_pause], gaps[~is_pause]
+    t0 = df["time"].min()
+
+    def conv(t):
+        """clock time -> recording time; each pause shrinks to one normal 1 s step"""
+        t = pd.to_datetime(t)
+        shift = pd.Timedelta(0)
+        for _, p in pauses.iterrows():
+            d = pd.Timedelta(seconds=float(p["seconds"]) - 1.0)
+            if isinstance(t, pd.Series):
+                shift = shift + (t >= p["end"]).astype(int) * d
+            elif t >= p["end"]:
+                shift = shift + d
+        return REC_EPOCH + (t - t0) - shift
+
+    out = df.copy()
+    out["time"] = conv(out["time"])
+    miss = missing.copy()
+    if len(miss):
+        miss["start"], miss["end"] = conv(miss["start"]), conv(miss["end"])
+    starts = [conv(pd.Timestamp(p["end"])) for _, p in pauses.iterrows()]
+    return out, miss, starts
+
+
+def recording_axis(fig: go.Figure, starts: list) -> go.Figure:
+    """h:mm recording-time ticks and a dashed line where every new part starts."""
+    fig.update_xaxes(tickformat="%H:%M", hoverformat="%H:%M:%S")
+    for k, x in enumerate(starts, start=2):
+        for ax in [a for a in fig.layout if a.startswith("xaxis")]:
+            ref = "x" + ax[5:]
+            yref = ("y" + ax[5:]) + " domain"
+            fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref=ref, yref=yref,
+                          line=dict(color="#e0e0e0", width=1.5, dash="dash"))
+        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=f"part {k} starts",
+                           showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11))
+    first = [a for a in fig.layout if a.startswith("xaxis")]
+    last = sorted(first, key=lambda a: int(a[5:] or 1))[-1] if first else "xaxis"
+    fig.layout[last].title = "recording time (h:mm), pauses between parts removed"
+    return fig
+
+
 def shade_gaps(fig: go.Figure, gaps: pd.DataFrame, rows: int = 1) -> go.Figure:
     for _, g in gaps.iterrows():
         pause = str(g.get("kind", "missing data")) != "missing data"
