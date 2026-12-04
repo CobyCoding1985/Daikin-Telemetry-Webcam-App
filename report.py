@@ -87,10 +87,7 @@ def figures(res: CleanResult, raw: pd.DataFrame | None, tiles_map: bool = True) 
         ("Airspeed", plots.fig_airspeed(df, gaps)),
         ("Pitot vs GPS dynamic pressure", plots.fig_dp_vs_q(df)),
         ("Structure of the box support", plots.fig_structure(df, gaps)),
-        ("Load cell", plots.fig_load(df, gaps) if "load_mean" in df.columns else None),
         ("Environment", plots.fig_lines(df, ["bme_temp", "bme_hum", "bme_press", "air_density"], "Environment (BME280)", gaps)),
-        ("Battery", plots.fig_lines(df, ["batt_v", "batt_a", "batt_soc"], "Battery", gaps)
-         if "batt_v" in df.columns else None),
         ("Data quality", plots.fig_quality(df, gaps)),
         ("Correlations", plots.fig_correlation(df)),
     ]
@@ -118,7 +115,7 @@ def build_report_html(res: CleanResult, summary: dict, raw: pd.DataFrame | None 
     parts.append("<h2>Vibration by speed band</h2><div class='card'>" + table(vibration_by_speed(res.df)) + "</div>")
     parts.append("<h2>What the cleaning changed</h2><div class='card'>" + table(res.log_frame()) + "</div>")
     gaps = res.gaps.copy()
-    parts.append("<h2>Missing data (gaps)</h2><div class='card'>" + table(gaps) + "</div>")
+    parts.append("<h2>Missing data and pauses</h2><div class='card'>" + table(gaps) + "</div>")
     parts.append("<h2>All summary values</h2><div class='card'><details><summary>show</summary>"
                  + table(flatten(summary)) + "</details></div>")
     parts.append("</div></body></html>")

@@ -171,16 +171,12 @@ def _present(*cols) -> bool:
 
 
 TAB_NAMES = ["Summary", "Route & speed", "Video", "Vibration", "Airspeed", "Structure", "Environment"]
-if _present("load_mean"):                    # sessions recorded before firmware 3.0
-    TAB_NAMES.append("Load cell")
-if _present("batt_v"):
-    TAB_NAMES.append("Battery")
-TAB_NAMES += ["Data quality", "Spectrogram", "Explore", "Compare", "Data & export"]
+TAB_NAMES += ["Data quality"] + (["Spectrogram"] if raw is not None else [])   # only with a _raw.csv
+TAB_NAMES += ["Explore", "Compare", "Data & export"]
 TABS = dict(zip(TAB_NAMES, st.tabs(TAB_NAMES)))
 tab_sum, tab_route, tab_video, tab_vib = TABS["Summary"], TABS["Route & speed"], TABS["Video"], TABS["Vibration"]
 tab_air, tab_struct, tab_env = TABS["Airspeed"], TABS["Structure"], TABS["Environment"]
-tab_load, tab_pow = TABS.get("Load cell"), TABS.get("Battery")
-tab_q, tab_spec, tab_exp, tab_cmp, tab_data = (TABS["Data quality"], TABS["Spectrogram"], TABS["Explore"],
+tab_q, tab_spec, tab_exp, tab_cmp, tab_data = (TABS["Data quality"], TABS.get("Spectrogram"), TABS["Explore"],
                                                TABS["Compare"], TABS["Data & export"])
 
 # ---- Summary
@@ -190,7 +186,9 @@ with tab_sum:
     def val(x):
         return "--" if x is None else x
     c = st.columns(6)
-    c[0].metric("Duration (min)", val(s["duration_min"]))
+    c[0].metric("Duration (min)", val(s["duration_min"]),
+                help=(f"recording time of {s['parts']} parts; the {s['pause_min']} min of pause between "
+                      "them are not counted") if (s.get("parts") or 1) > 1 else "recording time")
     c[1].metric("Completeness (%)", val(s["completeness_pct"]), help="rows received / seconds in the session")
     c[2].metric("Lost packets", val(s["lost_packets"]))
     c[3].metric("Distance (km)", val(dr.get("distance_km")))
@@ -215,7 +213,7 @@ with tab_sum:
         st.subheader("What the cleaning changed")
         table(res.log_frame())
     with right:
-        st.subheader("Missing data")
+        st.subheader("Missing data and pauses")
         table(res.gaps)
         st.subheader("Vibration by speed band")
         table(vibration_by_speed(df_vib))
@@ -407,21 +405,10 @@ with tab_struct:
                "with the car acceleration removed shows how much the support bends under aerodynamic load: compare "
                "it at low speed and at 70-80 km/h on a level road.")
 
-# ---- Load cell (old sessions)
-if tab_load is not None:
-    with tab_load:
-        show(plots.fig_load(df, gaps, smooth_s))
-        show(plots.fig_histogram(df, "load_mean"))
-
 # ---- Environment
 with tab_env:
     show(plots.fig_lines(df, ["bme_temp", "bme_hum", "bme_press", "air_density", "alt_m"],
                          "Environment (BME280) and altitude", gaps, smooth_s))
-
-# ---- Battery (old sessions)
-if tab_pow is not None:
-    with tab_pow:
-        show(plots.fig_lines(df, ["batt_v", "batt_a", "batt_w", "batt_soc", "energy_wh"], "Battery", gaps, smooth_s))
 
 # ---- Data quality
 with tab_q:
@@ -429,12 +416,9 @@ with tab_q:
         st.warning(f"Raspberry Pi under-voltage during {int((df['pi_undervolt'] == 1).sum())} s")
     show(plots.fig_quality(df, gaps))
 
-# ---- Spectrogram
-with tab_spec:
-    if raw is None:
-        st.info("This session has no raw file. Set SAVE_RAW = True in telemetria_final.py to record "
-                "the 512 Hz accelerometer signal (about 50 MB per hour).")
-    else:
+# ---- Spectrogram (the tab exists only when the session has a _raw.csv: SAVE_RAW = True on the Pi)
+if tab_spec is not None:
+    with tab_spec:
         a, b = st.columns(2)
         axis = a.radio("Axis", ["az", "ax", "ay"], horizontal=True, key="spec_axis",
                        format_func=lambda x: x[1].upper())
