@@ -39,7 +39,9 @@ def summarize(res: CleanResult, opt: CleanOptions | None = None) -> dict:
         "format": m.get("format"),
         "start": str(m.get("start", "")),
         "end": str(m.get("end", "")),
-        "duration_min": _f(m.get("duration_s", 0) / 60.0, 1),
+        "duration_min": _f(m.get("duration_s", 0) / 60.0, 1),          # recording time
+        "parts": m.get("parts", 1),
+        "pause_min": _f(m.get("pause_s", 0) / 60.0, 1),
         "rows_raw": m.get("rows_raw"),
         "rows_clean": m.get("rows_clean"),
         "completeness_pct": _f(m.get("completeness_pct"), 1),
@@ -113,16 +115,7 @@ def summarize(res: CleanResult, opt: CleanOptions | None = None) -> dict:
             st["pitch_change_70kmh_deg"] = _f(fast - slow, 2) if pd.notna(slow) and pd.notna(fast) else None
         out["structure"] = st
 
-    if "load_mean" in df.columns:
-        out["load"] = _stats(df["load_mean"], 3)
 
-    if "batt_v" in df.columns and df["batt_v"].notna().any():
-        out["power"] = {
-            "batt_v_start": _f(df["batt_v"].dropna().iloc[0]), "batt_v_end": _f(df["batt_v"].dropna().iloc[-1]),
-            "batt_a_mean": _f(df["batt_a"].mean()), "energy_wh": _f(df["energy_wh"].iloc[-1], 1)
-            if "energy_wh" in df.columns else None,
-            "soc_min": _f(df["batt_soc"].min(), 1) if "batt_soc" in df.columns else None,
-        }
     if "pi_undervolt" in df.columns:
         out.setdefault("power", {})["undervolt_s"] = int((df["pi_undervolt"] == 1).sum())
 

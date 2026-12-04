@@ -56,8 +56,11 @@ def smooth(s: pd.Series, window_s: int) -> pd.Series:
 
 def shade_gaps(fig: go.Figure, gaps: pd.DataFrame, rows: int = 1) -> go.Figure:
     for _, g in gaps.iterrows():
+        pause = str(g.get("kind", "missing data")) != "missing data"
         for r in range(1, rows + 1):
-            fig.add_vrect(x0=g["start"], x1=g["end"], fillcolor=RED, opacity=0.15, line_width=0,
+            label = dict(annotation_text="pause", annotation_position="top left") if pause and r == 1 else {}
+            fig.add_vrect(x0=g["start"], x1=g["end"], fillcolor="#888888" if pause else RED,
+                          opacity=0.12 if pause else 0.15, line_width=0, **label,
                           row=r if rows > 1 else None, col=1 if rows > 1 else None)
     return fig
 
@@ -233,31 +236,6 @@ def fig_lines(df: pd.DataFrame, cols: list[str], title: str, gaps: pd.DataFrame 
     return _style(fig, title, 160 + 150 * len(cols))
 
 
-def fig_load(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int = 1) -> go.Figure:
-    if not _has(df, "load_mean"):
-        return empty("No load cell data")
-    d = with_gap_breaks(df)
-    fig = go.Figure()
-    if _has(d, "load_min", "load_max"):
-        # one closed polygon per continuous stretch, so the band never bridges a gap
-        band = d[["time", "load_min", "load_max"]]
-        seg_id = band[["load_min", "load_max"]].isna().any(axis=1).cumsum()
-        first = True
-        for _, g in band.dropna().groupby(seg_id.loc[band.dropna().index]):
-            if len(g) < 2:
-                continue
-            fig.add_trace(go.Scatter(x=pd.concat([g["time"], g["time"][::-1]]),
-                                     y=pd.concat([g["load_max"], g["load_min"][::-1]]),
-                                     fill="toself", fillcolor="rgba(187,134,252,0.2)", line=dict(width=0),
-                                     hoverinfo="skip", name="min-max in 1 s", legendgroup="band", showlegend=first))
-            first = False
-    fig.add_trace(go.Scatter(x=_x(d), y=smooth(d["load_mean"], smooth_s), name="mean", line=dict(color=PURPLE, width=2)))
-    fig.update_yaxes(title_text=label("load_mean"))
-    if gaps is not None:
-        shade_gaps(fig, gaps)
-    return _style(fig, "Load cell / strain gauge", 420)
-
-
 def fig_airspeed(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int = 1) -> go.Figure:
     if not _has(df, "airspeed_kmh"):
         return empty("No pitot data (firmware 3.0 or later)")
@@ -363,7 +341,7 @@ def fig_histogram(df: pd.DataFrame, col: str, bins: int = 40) -> go.Figure:
 
 def fig_correlation(df: pd.DataFrame, cols: list[str] | None = None) -> go.Figure:
     cols = cols or ["speed_kmh", "long_accel_ms2", "lat_accel_ms2", "vib_rms_total", "az_rms", "az_freq",
-                    "airspeed_kmh", "wind_kmh", "disp_total_mm", "pitch_static_deg", "load_mean", "bme_temp", "alt_m"]
+                    "airspeed_kmh", "wind_kmh", "disp_total_mm", "pitch_static_deg", "bme_temp", "alt_m"]
     cols = [c for c in cols if _has(df, c) and df[c].nunique() > 2]
     if len(cols) < 2:
         return empty("Not enough variables to correlate")

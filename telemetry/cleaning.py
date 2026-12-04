@@ -10,7 +10,7 @@ Pipeline (each step is logged in CleanResult.log so you can show / defend what w
   6. ranges          physically impossible values -> NaN (ranges in schema.py)
   7. gps             no fix, few satellites, bad HDOP, position jumps, speed spikes -> NaN
   8. vibration       dominant frequency of a noise-level peak -> NaN
-  9. derived         distance, accelerations, total vibration, battery power and energy
+  9. derived         distance, accelerations, total vibration, airspeed / wind, structure
 Nothing is interpolated: a cleaned value is either the measured one or NaN.
 """
 
@@ -99,6 +99,12 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
                         "detail": "old v1 format: columns renamed, gyro rad/s -> deg/s"})
     res.meta["format"] = "v1 (legacy)" if legacy else "v2"
 
+    removed = [c for c in df.columns if c.startswith(("load_", "batt_")) or c in ("Load_Cell_Raw", "energy_wh")]
+    if removed:
+        df = df.drop(columns=removed)
+        res.log.append({"step": "load", "values_affected": len(removed),
+                        "detail": "columns of removed sensors dropped (load cell, battery): " + ", ".join(removed)})
+
     bad_text = 0
     for c in df.columns:
         if c in ("pi_time", "utc_time"):
@@ -142,6 +148,8 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         if "time_src" in df.columns:
             utc_t = utc_t.where(df["time_src"] >= 1)
         utc_t = utc_t.dt.tz_convert(opt.timezone).dt.tz_localize(None)
+        if "t_us" in df.columns:
+            utc_t = _fix_gps_leap_steps(utc_t, df, res)
     if utc_t is not None and utc_t.notna().mean() >= 0.5:
         t, res.meta["time_source"] = utc_t, "GPS UTC (shown in local time)"
     elif pi_t is not None:
@@ -167,22 +175,40 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
     df["elapsed_min"] = (df["time"] - df["time"].min()).dt.total_seconds() / 60.0
 
     # 5. gaps -----------------------------------------------------------------------------------
+    # A "part" column (written by join_parts / merge of several recordings) declares where the
+    # recording was stopped on purpose: the hole between two parts is a PAUSE, not lost data.
+    if "part" in df.columns:
+        df["part"] = df["part"].ffill().bfill().fillna(1).astype(int)
+    else:
+        df["part"] = 1
     dt = df["time"].diff().dt.total_seconds()
+    new_part = df["part"].diff().fillna(0) != 0
     gap_rows = df.index[dt > opt.gap_s]
     gaps = pd.DataFrame({
         "start": df["time"].shift(1).loc[gap_rows].values,
         "end": df["time"].loc[gap_rows].values,
         "seconds": dt.loc[gap_rows].values,
+        "kind": np.where(new_part.loc[gap_rows],
+                         [f"pause between part {int(a)} and {int(b)} (not recording)"
+                          for a, b in zip(df["part"].shift(1).loc[gap_rows].fillna(0), df["part"].loc[gap_rows])],
+                         "missing data"),
     })
     lost = 0
     if "seq" in df.columns:
-        dseq = df.groupby("segment")["seq"].diff()
+        dseq = df.groupby(["segment", "part"])["seq"].diff()
         lost = int((dseq[dseq > 1] - 1).sum())
+    n_lost = int((gaps["kind"] == "missing data").sum())
     res.gaps = gaps
     res.meta["lost_packets"] = lost
-    res.meta["gaps"] = len(gaps)
-    res.log.append({"step": "gaps", "values_affected": len(gaps),
+    res.meta["gaps"] = n_lost
+    res.meta["parts"] = int(df["part"].nunique())
+    res.meta["pause_s"] = float(gaps.loc[gaps["kind"] != "missing data", "seconds"].sum())
+    res.log.append({"step": "gaps", "values_affected": n_lost,
                     "detail": f"time holes > {opt.gap_s:g} s ({lost} packets lost); lines are broken there"})
+    if res.meta["parts"] > 1:
+        res.log.append({"step": "parts", "values_affected": res.meta["parts"],
+                        "detail": f"{res.meta['parts']} recordings joined; {res.meta['pause_s'] / 60:.1f} min of "
+                                  "pause between them are shown as pauses, not as lost data"})
 
     # 6. physical ranges ------------------------------------------------------------------------
     for c, spec in COLUMNS.items():
@@ -272,20 +298,42 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         # only the bending of the support (+ road slope)
         k = 1.0 if opt.imu_x_forward else -1.0
         df["pitch_static_deg"] = df["pitch_deg"] + k * np.degrees(np.arctan(df["long_accel_ms2"] / 9.80665))
-    if "batt_v" in df.columns and "batt_a" in df.columns:
-        df["batt_w"] = df["batt_v"] * df["batt_a"]
-        df["energy_wh"] = (df["batt_w"] * dt.where(consecutive) / 3600.0).fillna(0).cumsum()
 
     # meta -------------------------------------------------------------------------------------
     res.df = df
     if len(df):
         res.meta["start"] = df["time"].iloc[0]
         res.meta["end"] = df["time"].iloc[-1]
-        dur = (df["time"].iloc[-1] - df["time"].iloc[0]).total_seconds()
+        span = df.groupby("part")["time"].agg(["min", "max"])
+        dur = float((span["max"] - span["min"]).dt.total_seconds().sum())       # recording time only
         res.meta["duration_s"] = dur
+        res.meta["span_s"] = (df["time"].iloc[-1] - df["time"].iloc[0]).total_seconds()
         res.meta["rows_clean"] = len(df)
-        res.meta["completeness_pct"] = 100.0 * len(df) / max(1.0, dur + 1.0)
+        res.meta["completeness_pct"] = 100.0 * len(df) / max(1.0, dur + len(span))
     return res
+
+
+def _fix_gps_leap_steps(utc_t: pd.Series, df: pd.DataFrame, res: CleanResult) -> pd.Series:
+    """A u-blox GPS after a cold start uses a default GPS-UTC leap-second count and corrects it
+    when it receives the UTC parameters (up to 12.5 min later): its time jumps by whole seconds
+    while the Teensy clock (t_us) runs on smoothly. Rows BEFORE such a jump are moved by the jump,
+    so the time axis is continuous again. Only whole-second steps are touched."""
+    t_s = (utc_t - pd.Timestamp("1970-01-01")).dt.total_seconds()
+    off = t_s - df["t_us"] / 1e6
+    fixed = 0
+    for _, idx in df.groupby("segment").groups.items():
+        o = off.loc[idx].dropna()
+        step = o.diff()
+        jumps = step[(step.abs() >= 0.9) & ((step - step.round()).abs() < 0.1)]
+        for i, d in list(jumps.items())[::-1]:          # last jump first: the later time is right
+            before = o.index[o.index < i]
+            t_s.loc[before] += round(d)
+            o.loc[before] += round(d)
+            fixed += len(before)
+            res.log.append({"step": "time base", "values_affected": len(before),
+                            "detail": f"GPS leap-second update ({round(d):+d} s): earlier timestamps shifted "
+                                      "so the clock stays continuous with the Teensy clock"})
+    return pd.to_datetime(t_s, unit="s") if fixed else utc_t
 
 
 def load_and_clean(source, opt: CleanOptions | None = None, name: str = "") -> CleanResult:
