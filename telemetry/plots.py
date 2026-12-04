@@ -54,20 +54,32 @@ def smooth(s: pd.Series, window_s: int) -> pd.Series:
     return s if window_s <= 1 else s.rolling(window_s, center=True, min_periods=1).mean()
 
 
+def shade_gaps(fig: go.Figure, gaps: pd.DataFrame, rows: int = 1) -> go.Figure:
+    """red band = missing data; grey band labelled 'pause' = system stopped between two parts"""
+    for _, g in gaps.iterrows():
+        pause = str(g.get("kind", "missing data")) != "missing data"
+        for r in range(1, rows + 1):
+            label_kw = dict(annotation_text="pause", annotation_position="top left") if pause and r == 1 else {}
+            fig.add_vrect(x0=g["start"], x1=g["end"], fillcolor="#888888" if pause else RED,
+                          opacity=0.12 if pause else 0.15, line_width=0, **label_kw,
+                          row=r if rows > 1 else None, col=1 if rows > 1 else None)
+    return fig
+
+
 REC_EPOCH = pd.Timestamp("1970-01-01")
 
 
 def to_recording_time(df: pd.DataFrame, gaps: pd.DataFrame):
-    """Time axis without the pauses between recording parts, for presentations.
-    Returns (df, missing-data gaps, part starts) with 'time' = recording time since the start
-    (shown as h:mm). Clock time is lost on this axis, so every part start is marked with a line.
-    Only pauses declared by the 'part' column are removed; missing data stays visible."""
-    is_pause = gaps["kind"].astype(str) != "missing data" if "kind" in gaps.columns else pd.Series(False, gaps.index)
+    """Time axis without the pauses between recording parts (for presentations).
+    Returns (df, missing-data gaps, part starts): 'time' becomes recording time since the start
+    (shown as h:mm). Every pause shrinks to one normal 1 s step and every part start is marked,
+    so nothing is hidden. Only pauses declared by the 'part' column are removed."""
+    is_pause = (gaps["kind"].astype(str) != "missing data") if "kind" in gaps.columns \
+        else pd.Series(False, index=gaps.index)
     pauses, missing = gaps[is_pause], gaps[~is_pause]
     t0 = df["time"].min()
 
     def conv(t):
-        """clock time -> recording time; each pause shrinks to one normal 1 s step"""
         t = pd.to_datetime(t)
         shift = pd.Timedelta(0)
         for _, p in pauses.iterrows():
@@ -83,35 +95,23 @@ def to_recording_time(df: pd.DataFrame, gaps: pd.DataFrame):
     miss = missing.copy()
     if len(miss):
         miss["start"], miss["end"] = conv(miss["start"]), conv(miss["end"])
-    starts = [conv(pd.Timestamp(p["end"])) for _, p in pauses.iterrows()]
+    starts = [conv(pd.Timestamp(p["end"])) for _, p in pauses.iterrows() if p["end"] >= t0]
     return out, miss, starts
 
 
 def recording_axis(fig: go.Figure, starts: list) -> go.Figure:
     """h:mm recording-time ticks and a dashed line where every new part starts."""
+    xaxes = sorted([a for a in fig.layout if a.startswith("xaxis")], key=lambda a: int(a[5:] or 1))
     fig.update_xaxes(tickformat="%H:%M", hoverformat="%H:%M:%S")
     for k, x in enumerate(starts, start=2):
-        for ax in [a for a in fig.layout if a.startswith("xaxis")]:
-            ref = "x" + ax[5:]
-            yref = ("y" + ax[5:]) + " domain"
-            fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref=ref, yref=yref,
-                          line=dict(color="#e0e0e0", width=1.5, dash="dash"))
-        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=f"part {k} starts",
-                           showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11))
-    first = [a for a in fig.layout if a.startswith("xaxis")]
-    last = sorted(first, key=lambda a: int(a[5:] or 1))[-1] if first else "xaxis"
-    fig.layout[last].title = "recording time (h:mm), pauses between parts removed"
-    return fig
-
-
-def shade_gaps(fig: go.Figure, gaps: pd.DataFrame, rows: int = 1) -> go.Figure:
-    for _, g in gaps.iterrows():
-        pause = str(g.get("kind", "missing data")) != "missing data"
-        for r in range(1, rows + 1):
-            label = dict(annotation_text="pause", annotation_position="top left") if pause and r == 1 else {}
-            fig.add_vrect(x0=g["start"], x1=g["end"], fillcolor="#888888" if pause else RED,
-                          opacity=0.12 if pause else 0.15, line_width=0, **label,
-                          row=r if rows > 1 else None, col=1 if rows > 1 else None)
+        for ax in xaxes:
+            n = ax[5:]
+            fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, xref="x" + n, yref=f"y{n} domain",
+                          line=dict(color=TEXT, width=1.5, dash="dash"))
+        fig.add_annotation(x=x, y=1.0, xref="x", yref="paper", text=f"part {k} starts", showarrow=False,
+                           xanchor="left", yanchor="bottom", font=dict(size=11, color=TEXT))
+    if xaxes:
+        fig.layout[xaxes[-1]].title = "recording time (h:mm), pauses between parts removed"
     return fig
 
 
@@ -286,6 +286,31 @@ def fig_lines(df: pd.DataFrame, cols: list[str], title: str, gaps: pd.DataFrame 
     return _style(fig, title, 160 + 150 * len(cols))
 
 
+def fig_load(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int = 1) -> go.Figure:
+    if not _has(df, "load_mean"):
+        return empty("No load cell data")
+    d = with_gap_breaks(df)
+    fig = go.Figure()
+    if _has(d, "load_min", "load_max"):
+        # one closed polygon per continuous stretch, so the band never bridges a gap
+        band = d[["time", "load_min", "load_max"]]
+        seg_id = band[["load_min", "load_max"]].isna().any(axis=1).cumsum()
+        first = True
+        for _, g in band.dropna().groupby(seg_id.loc[band.dropna().index]):
+            if len(g) < 2:
+                continue
+            fig.add_trace(go.Scatter(x=pd.concat([g["time"], g["time"][::-1]]),
+                                     y=pd.concat([g["load_max"], g["load_min"][::-1]]),
+                                     fill="toself", fillcolor="rgba(187,134,252,0.2)", line=dict(width=0),
+                                     hoverinfo="skip", name="min-max in 1 s", legendgroup="band", showlegend=first))
+            first = False
+    fig.add_trace(go.Scatter(x=_x(d), y=smooth(d["load_mean"], smooth_s), name="mean", line=dict(color=PURPLE, width=2)))
+    fig.update_yaxes(title_text=label("load_mean"))
+    if gaps is not None:
+        shade_gaps(fig, gaps)
+    return _style(fig, "Load cell / strain gauge", 420)
+
+
 def fig_airspeed(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int = 1) -> go.Figure:
     if not _has(df, "airspeed_kmh"):
         return empty("No pitot data (firmware 3.0 or later)")
@@ -326,13 +351,69 @@ def fig_dp_vs_q(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def pitot_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Expected (0.5 rho v_GPS^2) vs measured pitot pressure per speed band."""
+    if not _has(df, "dp_pa", "q_gps_pa", "speed_kmh"):
+        return pd.DataFrame()
+    d = df.dropna(subset=["dp_pa", "q_gps_pa", "speed_kmh"])
+    bins = [0, 2, 20, 40, 60, 80, 100, 250]
+    names = ["0-2", "2-20", "20-40", "40-60", "60-80", "80-100", "100+"]
+    d = d.assign(band=pd.cut(d["speed_kmh"], bins, labels=names, include_lowest=True))
+    t = d.groupby("band", observed=True).agg(
+        seconds=("dp_pa", "size"), expected_pa=("q_gps_pa", "mean"), measured_pa=("dp_pa", "mean"),
+        negative_pct=("dp_pa", lambda x: 100.0 * (x < -3).mean()),
+        noise_pa=("dp_std_pa", "mean") if "dp_std_pa" in d.columns else ("dp_pa", "std"))
+    t["measured_pct_of_expected"] = 100.0 * t["measured_pa"] / t["expected_pa"].where(t["expected_pa"] > 5)
+    t = t.round(1).reset_index().rename(columns={
+        "band": "speed (km/h)", "expected_pa": "expected 0.5 rho v^2 (Pa)", "measured_pa": "pitot mean (Pa)",
+        "negative_pct": "time negative (%)", "noise_pa": "noise within 1 s (Pa)",
+        "measured_pct_of_expected": "measured / expected (%)"})
+    return t
+
+
+def fig_pitot_check(df: pd.DataFrame) -> go.Figure:
+    t = pitot_table(df)
+    if t.empty:
+        return empty("Needs pitot, GPS speed and air density")
+    x = t["speed (km/h)"].astype(str)
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=x, y=t["expected 0.5 rho v^2 (Pa)"], name="expected from GPS speed", marker_color=MUTED))
+    fig.add_trace(go.Bar(x=x, y=t["pitot mean (Pa)"], name="pitot measured", marker_color=CYAN,
+                         error_y=dict(type="data", array=t["noise within 1 s (Pa)"], color=AMBER, thickness=1)))
+    fig.update_xaxes(title_text="speed band (km/h)")
+    fig.update_yaxes(title_text="differential pressure (Pa)")
+    fig = _style(fig, "Pitot check: expected vs measured pressure (error bar = noise within 1 s)", 420)
+    fig.update_layout(barmode="group", hovermode="x")
+    return fig
+
+
+def fig_instant(df: pd.DataFrame, cols: list[str], marker_time=None) -> go.Figure:
+    """Lines with small markers so a click selects one second (used by the instant inspector)."""
+    cols = [c for c in cols if _has(df, c)]
+    if not cols:
+        return empty("Nothing to show")
+    fig = make_subplots(rows=len(cols), cols=1, shared_xaxes=True, vertical_spacing=0.05)
+    pal = [GREEN, CYAN, AMBER, PURPLE, RED]
+    for i, c in enumerate(cols, start=1):
+        fig.add_trace(go.Scatter(x=df["time"], y=df[c], name=label(c), mode="lines+markers",
+                                 marker=dict(size=4), line=dict(color=pal[(i - 1) % len(pal)], width=1.2)), i, 1)
+        fig.update_yaxes(title_text=label(c), title_font=dict(size=10), row=i, col=1)
+    if marker_time is not None:
+        for i in range(1, len(cols) + 1):
+            fig.add_vline(x=marker_time, line=dict(color=RED, width=2), row=i, col=1)
+    fig = _style(fig, "Click a point to see every value of that second", 120 + 150 * len(cols))
+    fig.update_layout(showlegend=False, hovermode="x unified", clickmode="event+select")
+    return fig
+
+
 def fig_structure(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: int = 1) -> go.Figure:
     if not _has(df, "disp_z_mm"):
         return empty("No structure data (firmware 3.0 or later)")
     d = with_gap_breaks(df)
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06,
                         subplot_titles=("Displacement RMS of the box (3-200 Hz)", "Resonance",
-                                        "Tilt vs reference"))
+                                        "Tilt of the box (car acceleration removed, 0 = parked)"
+                                        if _has(df, "tilt_fwd_deg") else "Tilt vs reference"))
     for a, col in (("x", CYAN), ("y", PURPLE), ("z", AMBER)):
         c = f"disp_{a}_mm"
         if c in d.columns:
@@ -345,9 +426,11 @@ def fig_structure(df: pd.DataFrame, gaps: pd.DataFrame | None = None, smooth_s: 
             tip = d["res_freq_hz"].round(1).astype(str) + " Hz, " + d.get("res_amp_ms2", pd.Series(index=d.index)).round(2).astype(str) + " m/s2"
         fig.add_trace(go.Bar(x=_x(d), y=lvl, marker_color=colors, name="resonance level", showlegend=False,
                              hovertext=tip), 2, 1)
-    for c, col, nm in (("pitch_deg", MUTED, "pitch (raw)"), ("pitch_static_deg", GREEN, "pitch (accel removed)"),
-                       ("roll_deg", PURPLE, "roll")):
-        if c in d.columns:
+    tilt = (("tilt_fwd_deg", GREEN, "front/back tilt (+ = front up)"), ("tilt_side_deg", PURPLE, "side tilt")) \
+        if _has(d, "tilt_fwd_deg") else \
+        (("pitch_deg", MUTED, "pitch (raw)"), ("pitch_static_deg", GREEN, "pitch (accel removed)"), ("roll_deg", PURPLE, "roll"))
+    for c, col, nm in tilt:
+        if _has(d, c):
             fig.add_trace(go.Scatter(x=_x(d), y=smooth(d[c], max(smooth_s, 3)), name=nm, line=dict(color=col, width=1.3)), 3, 1)
     fig.update_yaxes(title_text="mm", row=1, col=1)
     fig.update_yaxes(title_text="level", range=[0, 2.2], tickvals=[0, 1, 2], row=2, col=1)
@@ -391,7 +474,7 @@ def fig_histogram(df: pd.DataFrame, col: str, bins: int = 40) -> go.Figure:
 
 def fig_correlation(df: pd.DataFrame, cols: list[str] | None = None) -> go.Figure:
     cols = cols or ["speed_kmh", "long_accel_ms2", "lat_accel_ms2", "vib_rms_total", "az_rms", "az_freq",
-                    "airspeed_kmh", "wind_kmh", "disp_total_mm", "pitch_static_deg", "bme_temp", "alt_m"]
+                    "airspeed_kmh", "wind_kmh", "disp_total_mm", "pitch_static_deg", "load_mean", "bme_temp", "alt_m"]
     cols = [c for c in cols if _has(df, c) and df[c].nunique() > 2]
     if len(cols) < 2:
         return empty("Not enough variables to correlate")

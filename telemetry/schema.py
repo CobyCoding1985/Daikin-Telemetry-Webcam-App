@@ -109,6 +109,9 @@ COLUMNS: dict[str, Col] = {
     "q_gps_pa":       Col("Dyn. pressure from GPS", "Pa", "derived"),
     "disp_total_mm":  Col("Displacement RMS total", "mm", "derived"),
     "pitch_static_deg": Col("Static pitch (accel removed)", "deg", "derived"),
+    "tilt_fwd_deg":   Col("Box tilt front/back (+ front up)", "deg", "derived"),
+    "tilt_side_deg":  Col("Box tilt sideways", "deg", "derived"),
+    "part":           Col("Recording part", "", "quality"),
 }
 
 # Old CSV from telemetria_4.0.py / v1 Teensy firmware -> current names.

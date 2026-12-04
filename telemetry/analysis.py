@@ -77,6 +77,13 @@ def summarize(res: CleanResult, opt: CleanOptions | None = None) -> dict:
             common = _f(freq.dropna().round(0).mode().iloc[0], 0)
         vib[a] = {"rms": _stats(df[f"{a}_rms"], 3), "peak_max": _f(df.get(f"{a}_peak", pd.Series()).max(), 3),
                   "most_common_freq_hz": common}
+    mount = m.get("imu_mount") or {}
+    vert = "a" + mount.get("vertical", "Z").lower()
+    if vert in vib:
+        vib["vertical_axis"] = vert[1].upper()
+        vib["vertical_rms_mean"] = vib[vert]["rms"]["mean"]
+    if mount:
+        out["imu_mount"] = mount
     if "vib_rms_total" in df.columns and "speed_kmh" in df.columns:
         both = df[["vib_rms_total", "speed_kmh"]].dropna()
         vib["corr_rms_total_vs_speed"] = _f(both.corr().iloc[0, 1], 3) if len(both) > 10 else None
@@ -86,6 +93,8 @@ def summarize(res: CleanResult, opt: CleanOptions | None = None) -> dict:
     env = {c: _stats(df[c]) for c in ("bme_temp", "bme_hum", "bme_press", "air_density") if c in df.columns}
     if env:
         out["environment"] = env
+    if "pitot" in m:
+        out["pitot_check"] = m["pitot"]
     if "airspeed_kmh" in df.columns and df["airspeed_kmh"].notna().any():
         air = {"max_airspeed_kmh": _f(df["airspeed_kmh"].max(), 1)}
         if "wind_kmh" in df.columns and "speed_kmh" in df.columns:
@@ -109,13 +118,23 @@ def summarize(res: CleanResult, opt: CleanOptions | None = None) -> dict:
             if c in df.columns:
                 st[f"disp_{a}_max_mm"] = _f(df[c].max(), 3)
                 st[f"disp_{a}_mean_mm"] = _f(df[c].mean(), 3)
-        if "pitch_static_deg" in df.columns and "speed_kmh" in df.columns:
-            slow = df.loc[df["speed_kmh"] < 10, "pitch_static_deg"].median()
-            fast = df.loc[df["speed_kmh"] > 70, "pitch_static_deg"].median()
+        tcol = "tilt_fwd_deg" if "tilt_fwd_deg" in df.columns else "pitch_static_deg"
+        if tcol in df.columns and "speed_kmh" in df.columns:
+            slow = df.loc[df["speed_kmh"] < 10, tcol].median()
+            fast = df.loc[df["speed_kmh"] > 70, tcol].median()
             st["pitch_change_70kmh_deg"] = _f(fast - slow, 2) if pd.notna(slow) and pd.notna(fast) else None
         out["structure"] = st
 
+    if "load_mean" in df.columns:
+        out["load"] = _stats(df["load_mean"], 3)
 
+    if "batt_v" in df.columns and df["batt_v"].notna().any():
+        out["power"] = {
+            "batt_v_start": _f(df["batt_v"].dropna().iloc[0]), "batt_v_end": _f(df["batt_v"].dropna().iloc[-1]),
+            "batt_a_mean": _f(df["batt_a"].mean()), "energy_wh": _f(df["energy_wh"].iloc[-1], 1)
+            if "energy_wh" in df.columns else None,
+            "soc_min": _f(df["batt_soc"].min(), 1) if "batt_soc" in df.columns else None,
+        }
     if "pi_undervolt" in df.columns:
         out.setdefault("power", {})["undervolt_s"] = int((df["pi_undervolt"] == 1).sum())
 

@@ -156,10 +156,9 @@ with st.sidebar.expander("View", expanded=True):
     moving_only = st.checkbox("Only while moving (vibration charts)", False)
     n_parts = int(res.meta.get("parts", 1) or 1)
     rec_axis = st.checkbox("Join the parts: time axis without the pauses", False, disabled=n_parts < 2,
-                           help="Charts over time use RECORDING time (h:mm from the start) and the "
-                                "pause between parts is removed; a dashed line marks where each part "
-                                "starts. Clock times are not shown on this axis. Only for sessions "
-                                "made of several parts (column 'part').")
+                           help="For sessions made of several recordings (column 'part'). Charts over time "
+                                "use RECORDING time (h:mm from the start): the pause between parts is removed "
+                                "and a dashed line marks where each part starts. The data is not changed.")
 
 df = df_all[(df_all["elapsed_min"] >= t0) & (df_all["elapsed_min"] <= t1)]
 gaps = res.gaps
@@ -188,13 +187,19 @@ def _present(*cols) -> bool:
 
 
 TAB_NAMES = ["Summary", "Route & speed", "Video", "Vibration", "Airspeed", "Structure", "Environment"]
-TAB_NAMES += ["Data quality"] + (["Spectrogram"] if raw is not None else [])   # only with a _raw.csv
-TAB_NAMES += ["Explore", "Compare", "Data & export"]
+if _present("load_mean"):                    # sessions recorded before firmware 3.0
+    TAB_NAMES.append("Load cell")
+if _present("batt_v"):
+    TAB_NAMES.append("Battery")
+TAB_NAMES += ["Data quality"] + (["Spectrogram"] if raw is not None else []) + \
+    ["Instant", "Explore", "Compare", "Data & export"]
 TABS = dict(zip(TAB_NAMES, st.tabs(TAB_NAMES)))
 tab_sum, tab_route, tab_video, tab_vib = TABS["Summary"], TABS["Route & speed"], TABS["Video"], TABS["Vibration"]
 tab_air, tab_struct, tab_env = TABS["Airspeed"], TABS["Structure"], TABS["Environment"]
+tab_load, tab_pow = TABS.get("Load cell"), TABS.get("Battery")
 tab_q, tab_spec, tab_exp, tab_cmp, tab_data = (TABS["Data quality"], TABS.get("Spectrogram"), TABS["Explore"],
                                                TABS["Compare"], TABS["Data & export"])
+tab_inst = TABS["Instant"]
 
 # ---- Summary
 with tab_sum:
@@ -204,7 +209,7 @@ with tab_sum:
         return "--" if x is None else x
     c = st.columns(6)
     c[0].metric("Duration (min)", val(s["duration_min"]),
-                help=(f"recording time of {s['parts']} parts; the {s['pause_min']} min of pause between "
+                help=(f"recording time of {s.get('parts')} parts; the {s.get('pause_min')} min of pause between "
                       "them are not counted") if (s.get("parts") or 1) > 1 else "recording time")
     c[1].metric("Completeness (%)", val(s["completeness_pct"]), help="rows received / seconds in the session")
     c[2].metric("Lost packets", val(s["lost_packets"]))
@@ -214,17 +219,27 @@ with tab_sum:
     c = st.columns(6)
     c[0].metric("Max accel (m/s^2)", val(dr.get("max_accel_ms2")))
     c[1].metric("Max brake (m/s^2)", val(dr.get("max_brake_ms2")))
-    c[2].metric("Vertical vib. RMS (m/s^2)", val(vb.get("az", {}).get("rms", {}).get("mean")))
+    c[2].metric(f"Vertical vib. RMS {vb.get('vertical_axis', 'Z')} (m/s^2)",
+                val(vb.get("vertical_rms_mean", vb.get("az", {}).get("rms", {}).get("mean"))))
     c[3].metric("Vibration vs speed (r)", val(vb.get("corr_rms_total_vs_speed")))
     c[4].metric("Missed IMU samples", val(q.get("missed_total")))
     c[5].metric("Resonance WARNING (s)", val(sr.get("warning_s")))
     c = st.columns(6)
-    c[0].metric("Max airspeed (km/h)", val(ai.get("max_airspeed_kmh")))
+    pc = summary.get("pitot_check") or {}
+    c[0].metric("Max airspeed (km/h)", val(ai.get("max_airspeed_kmh")) if pc.get("valid", True) else "not valid",
+                help=None if pc.get("valid", True) else "pitot check failed: see the Airspeed tab")
     c[1].metric("Mean headwind >40 km/h", val(ai.get("mean_headwind_kmh_above_40")))
     c[2].metric("Pitot vs GPS q (r)", val(ai.get("corr_dp_vs_q_gps")))
-    c[3].metric("Max displacement Z (mm)", val(sr.get("disp_z_max_mm")))
+    vax = (summary.get("imu_mount") or {}).get("vertical", "Z")
+    c[3].metric(f"Max displacement {vax} (mm)", val(sr.get(f"disp_{vax.lower()}_max_mm")),
+                help="vertical axis of the accelerometer as mounted")
     c[4].metric("Resonance caution (s)", val(sr.get("caution_s")))
     c[5].metric("Natural freq. (Hz)", val(sr.get("natural_freq_hz")))
+    mt = summary.get("imu_mount") or {}
+    if mt.get("forward"):
+        st.caption(f"Accelerometer mounting found from the data: {mt['vertical']} vertical, "
+                   f"{'-' if mt.get('forward_sign', 1) < 0 else '+'}{mt['forward']} forward, {mt['lateral']} lateral. "
+                   "Vibration axes keep the sensor names (X, Y, Z).")
     left, right = st.columns([3, 2])
     with left:
         st.subheader("What the cleaning changed")
@@ -395,14 +410,30 @@ with tab_vib:
 
 # ---- Airspeed (pitot)
 with tab_air:
-    show(tfig(plots.fig_airspeed(df_t, gaps_t, smooth_s)))
+    pc = summary.get("pitot_check") or {}
+    if pc and not pc.get("valid", True):
+        st.error(f"Pitot check FAILED: above 40 km/h the pitot read only {100 * pc['ratio']:.0f}% of the pressure "
+                 f"expected from the GPS speed (0.5 rho v^2), with no correlation (r = {pc['corr']}). The sensor "
+                 "works (bench test) but the tube did not see the airflow: position, orientation, blocked or "
+                 "leaking hose. Airspeed and wind are hidden; the measured pressure dp_pa is kept as it is. "
+                 "It is not rescaled: a factor of ~40 on noise would be invented data.")
+    elif pc:
+        st.success(f"Pitot check OK: {100 * pc['ratio']:.0f}% of 0.5 rho v_GPS^2 above 40 km/h (r = {pc['corr']}).")
+    show(plots.fig_pitot_check(df))
+    table(plots.pitot_table(df))
+    if df["airspeed_kmh"].notna().any() if "airspeed_kmh" in df.columns else False:
+        show(tfig(plots.fig_airspeed(df_t, gaps_t, smooth_s)))
     a, b = st.columns(2)
     with a:
         show(plots.fig_dp_vs_q(df))
     with b:
-        show(plots.fig_histogram(df, "wind_kmh"))
-    st.caption("Points above the 1:1 line = headwind, below = tailwind. With no wind they should sit on it: "
-               "if they are all off by the same factor, the tube position (boundary layer) or the zero is off.")
+        if "wind_kmh" in df.columns and df["wind_kmh"].notna().any():
+            show(plots.fig_histogram(df, "wind_kmh"))
+        else:
+            show(plots.fig_histogram(df, "dp_pa"))
+    st.caption("Pitot vs GPS: with no wind the points sit on the 1:1 line (headwind above, tailwind below). "
+               "To check the installation: blow AT the tip of the tube (not into the hose) and dp must rise; "
+               "at a steady 40 / 60 / 80 km/h expect about 60 / 130 / 235 Pa at 1900 m altitude.")
 
 # ---- Structure (box support)
 with tab_struct:
@@ -418,14 +449,26 @@ with tab_struct:
             fig.update_xaxes(title_text="speed (km/h)")
             fig.update_yaxes(title_text="displacement RMS total (mm)")
             show(plots._style(fig, "Displacement vs speed (colour = resonance level)", 460))
-    st.caption("Displacement = vibration of the box (acceleration integrated twice, 3-200 Hz). The static pitch "
-               "with the car acceleration removed shows how much the support bends under aerodynamic load: compare "
-               "it at low speed and at 70-80 km/h on a level road.")
+    st.caption("Displacement = vibration of the box (acceleration integrated twice, 3-200 Hz). Tilt is "
+               "recomputed from the 1 s mean accelerations with the axes found in the data (the firmware roll "
+               "assumed Z vertical) and with the car's own acceleration removed; 0 = as when parked. Compare it "
+               "at low speed and at 70-80 km/h on a level road to see how the support bends.")
+
+# ---- Load cell (old sessions)
+if tab_load is not None:
+    with tab_load:
+        show(plots.fig_load(df, gaps, smooth_s))
+        show(plots.fig_histogram(df, "load_mean"))
 
 # ---- Environment
 with tab_env:
     show(tfig(plots.fig_lines(df_t, ["bme_temp", "bme_hum", "bme_press", "air_density", "alt_m"],
                               "Environment (BME280) and altitude", gaps_t, smooth_s)))
+
+# ---- Battery (old sessions)
+if tab_pow is not None:
+    with tab_pow:
+        show(plots.fig_lines(df, ["batt_v", "batt_a", "batt_w", "batt_soc", "energy_wh"], "Battery", gaps, smooth_s))
 
 # ---- Data quality
 with tab_q:
@@ -433,14 +476,65 @@ with tab_q:
         st.warning(f"Raspberry Pi under-voltage during {int((df['pi_undervolt'] == 1).sum())} s")
     show(tfig(plots.fig_quality(df_t, gaps_t)))
 
-# ---- Spectrogram (the tab exists only when the session has a _raw.csv: SAVE_RAW = True on the Pi)
-if tab_spec is not None:
+# ---- Spectrogram
+if tab_spec is not None:              # only sessions recorded with SAVE_RAW = True
     with tab_spec:
         a, b = st.columns(2)
         axis = a.radio("Axis", ["az", "ax", "ay"], horizontal=True, key="spec_axis",
                        format_func=lambda x: x[1].upper())
         fmax = b.slider("Max frequency (Hz)", 20, 256, 128)
         show(plots.fig_spectrogram(raw, axis, fmax=fmax))
+
+# ---- Instant: click a point -> every value of that second
+def instant_table(r: pd.Series) -> pd.DataFrame:
+    group_order = ["gps", "vibration", "structure", "air", "environment", "derived", "power", "quality", "other"]
+    rows = []
+    for c, v in r.items():
+        if c in ("time", "pi_time", "utc_time", "elapsed_min") or not pd.api.types.is_number(v) or pd.isna(v):
+            continue
+        spec = COLUMNS.get(c)
+        rows.append({"group": spec.group if spec else "other", "variable": spec.label if spec else c,
+                     "value": f"{float(v):.10g}", "unit": spec.unit if spec else "", "column": c})
+    t = pd.DataFrame(rows)
+    if t.empty:
+        return t
+    t["order"] = t["group"].map({g: i for i, g in enumerate(group_order)}).fillna(len(group_order))
+    return t.sort_values(["order", "column"]).drop(columns="order")
+
+
+with tab_inst:
+    if not len(df):
+        st.info("No data in the selected time window")
+    else:
+        ev = st.session_state.get("inst_chart")
+        pts = (ev.get("selection", {}).get("points", []) if isinstance(ev, dict)
+               else getattr(getattr(ev, "selection", None), "points", [])) if ev else []
+        sig = str(pts[0].get("x")) if pts else None
+        if sig and sig != st.session_state.get("inst_last"):       # a new click: move the slider there
+            st.session_state["inst_last"] = sig
+            k = int(df_t["time"].searchsorted(pd.Timestamp(pts[0]["x"])))
+            st.session_state["inst_pos"] = min(max(k, 0), len(df_t) - 1)
+        st.session_state["inst_pos"] = min(int(st.session_state.get("inst_pos", 0)), len(df_t) - 1)
+        num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and df[c].notna().any()]
+        a, b = st.columns([3, 2])
+        pos = a.slider("Second (or click a point in the chart)", 0, len(df_t) - 1, key="inst_pos")
+        show_cols = b.multiselect("Variables in the chart", num_cols, format_func=label,
+                                  default=[c for c in ("speed_kmh", "vib_rms_total", "disp_total_mm", "res_level")
+                                           if c in num_cols])
+        idx = df_t.index[pos]
+        fig = tfig(plots.fig_instant(df_t, show_cols, marker_time=df_t["time"].loc[idx]))
+        full_width(st.plotly_chart, fig, config=PLOT_CFG, key="inst_chart", on_select="rerun",
+                   selection_mode="points")
+        r = df.loc[idx]
+        head = f"**{r['time']:%Y-%m-%d %H:%M:%S}** (clock)"
+        if part_starts is not None:
+            head += f"  |  recording time {df_t['time'].loc[idx]:%H:%M:%S}"
+        if "part" in r and n_parts > 1:
+            head += f"  |  part {int(r['part'])}"
+        st.markdown(head)
+        if pd.notna(r.get("lat")) and pd.notna(r.get("lon")):
+            st.markdown(f"[Open this point in Google Maps](https://www.google.com/maps?q={r['lat']:.6f},{r['lon']:.6f})")
+        table(instant_table(r), height=520)
 
 # ---- Explore: any variable against any other
 with tab_exp:

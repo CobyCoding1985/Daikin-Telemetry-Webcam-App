@@ -46,23 +46,27 @@ def tiles(summary: dict) -> list[tuple[str, str]]:
     v, q = summary.get("vibration", {}), summary.get("quality", {})
     env, sr, ai = summary.get("environment", {}), summary.get("structure", {}), summary.get("airspeed", {})
 
+    vax = (summary.get("imu_mount") or {}).get("vertical", "Z")
+
     def fmt(x, unit=""):
         return "--" if x is None else f"{x}{unit}"
     out = [
-        ("Duration", fmt(s.get("duration_min"), " min")),
+        ("Duration", fmt(s.get("duration_min"), " min") + (f" ({s.get('parts')} parts)" if (s.get("parts") or 1) > 1 else "")),
         ("Data completeness", fmt(s.get("completeness_pct"), " %")),
         ("Lost packets", fmt(s.get("lost_packets"))),
         ("Distance", fmt(d.get("distance_km"), " km")),
         ("Max speed", fmt(d.get("max_speed_kmh"), " km/h")),
         ("Time at >= 80 km/h", fmt(d.get("time_above_80_min"), " min")),
         ("Max accel / brake", f"{fmt(d.get('max_accel_ms2'))} / {fmt(d.get('max_brake_ms2'))} m/s^2"),
-        ("Vertical vib. RMS (mean)", fmt(v.get("az", {}).get("rms", {}).get("mean"), " m/s^2")),
+        (f"Vertical vib. RMS ({v.get('vertical_axis', 'Z')}, mean)",
+         fmt(v.get("vertical_rms_mean", v.get("az", {}).get("rms", {}).get("mean")), " m/s^2")),
         ("Vib. vs speed (r)", fmt(v.get("corr_rms_total_vs_speed"))),
         ("Air temp (mean)", fmt(env.get("bme_temp", {}).get("mean"), " C")),
         ("Missed IMU samples", fmt(q.get("missed_total"))),
-        ("Max airspeed (pitot)", fmt(ai.get("max_airspeed_kmh"), " km/h")),
+        ("Max airspeed (pitot)", fmt(ai.get("max_airspeed_kmh"), " km/h")
+         if (summary.get("pitot_check") or {}).get("valid", True) else "not valid (pitot check)"),
         ("Mean headwind > 40 km/h", fmt(ai.get("mean_headwind_kmh_above_40"), " km/h")),
-        ("Max box displacement Z", fmt(sr.get("disp_z_max_mm"), " mm")),
+        ("Max box displacement " + vax, fmt(sr.get("disp_" + vax.lower() + "_max_mm"), " mm")),
         ("Resonance warning / caution", f"{fmt(sr.get('warning_s'))} / {fmt(sr.get('caution_s'))} s"),
     ]
     return out
@@ -86,8 +90,12 @@ def figures(res: CleanResult, raw: pd.DataFrame | None, tiles_map: bool = True) 
         ("Spectrogram", plots.fig_spectrogram(raw) if raw is not None else None),
         ("Airspeed", plots.fig_airspeed(df, gaps)),
         ("Pitot vs GPS dynamic pressure", plots.fig_dp_vs_q(df)),
+        ("Pitot check", plots.fig_pitot_check(df)),
         ("Structure of the box support", plots.fig_structure(df, gaps)),
+        ("Load cell", plots.fig_load(df, gaps) if "load_mean" in df.columns else None),
         ("Environment", plots.fig_lines(df, ["bme_temp", "bme_hum", "bme_press", "air_density"], "Environment (BME280)", gaps)),
+        ("Battery", plots.fig_lines(df, ["batt_v", "batt_a", "batt_soc"], "Battery", gaps)
+         if "batt_v" in df.columns else None),
         ("Data quality", plots.fig_quality(df, gaps)),
         ("Correlations", plots.fig_correlation(df)),
     ]
@@ -116,6 +124,13 @@ def build_report_html(res: CleanResult, summary: dict, raw: pd.DataFrame | None 
     parts.append("<h2>What the cleaning changed</h2><div class='card'>" + table(res.log_frame()) + "</div>")
     gaps = res.gaps.copy()
     parts.append("<h2>Missing data and pauses</h2><div class='card'>" + table(gaps) + "</div>")
+    pc = summary.get("pitot_check")
+    if pc:
+        verdict = ("OK" if pc.get("valid") else "NOT VALID: the tube did not see the airflow (position / "
+                   "orientation); airspeed hidden, pressure kept as measured")
+        parts.append(f"<h2>Pitot check</h2><div class='card'><p>Above 40 km/h the pitot read "
+                     f"{100 * pc.get('ratio', 0):.0f}% of 0.5 rho v_GPS^2 (r = {pc.get('corr')}): {html.escape(verdict)}</p>"
+                     + table(plots.pitot_table(res.df)) + "</div>")
     parts.append("<h2>All summary values</h2><div class='card'><details><summary>show</summary>"
                  + table(flatten(summary)) + "</details></div>")
     parts.append("</div></body></html>")

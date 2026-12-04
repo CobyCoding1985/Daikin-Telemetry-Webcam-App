@@ -10,8 +10,13 @@ Pipeline (each step is logged in CleanResult.log so you can show / defend what w
   6. ranges          physically impossible values -> NaN (ranges in schema.py)
   7. gps             no fix, few satellites, bad HDOP, position jumps, speed spikes -> NaN
   8. vibration       dominant frequency of a noise-level peak -> NaN
-  9. derived         distance, accelerations, total vibration, airspeed / wind, structure
+  9. derived         distance, accelerations, total vibration, battery power and energy
+ 10. IMU mounting    which accelerometer axis is vertical / forward / lateral (found from the
+                     data), tilt recomputed with the right axes
+ 11. pitot check     pitot pressure compared with 0.5 rho v_GPS^2; airspeed hidden if it fails
 Nothing is interpolated: a cleaned value is either the measured one or NaN.
+Several recordings joined in one file need a 'part' column (1, 2, ...): the time between parts
+is a PAUSE (system stopped on purpose), not lost data.
 """
 
 from __future__ import annotations
@@ -35,7 +40,9 @@ class CleanOptions:
     min_vib_amp_ms2: float = 0.05            # dominant frequency below this amplitude is noise
     gap_s: float = 1.5                       # time step above this = gap
     moving_kmh: float = 5.0                  # "moving" threshold for stats
-    imu_x_forward: bool = True               # IMU X axis points to the front of the car (for static pitch)
+    imu_x_forward: bool = True               # only for the old pitch_static_deg (mounting not detected)
+    pitot_min_ratio: float = 0.3             # pitot dp / (0.5 rho v_GPS^2) below this above 40 km/h = invalid
+    hide_invalid_airspeed: bool = True       # failed pitot check -> airspeed and wind set to NaN
 
 
 @dataclass
@@ -98,12 +105,6 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         res.log.append({"step": "load", "values_affected": len(legacy),
                         "detail": "old v1 format: columns renamed, gyro rad/s -> deg/s"})
     res.meta["format"] = "v1 (legacy)" if legacy else "v2"
-
-    removed = [c for c in df.columns if c.startswith(("load_", "batt_")) or c in ("Load_Cell_Raw", "energy_wh")]
-    if removed:
-        df = df.drop(columns=removed)
-        res.log.append({"step": "load", "values_affected": len(removed),
-                        "detail": "columns of removed sensors dropped (load cell, battery): " + ", ".join(removed)})
 
     bad_text = 0
     for c in df.columns:
@@ -175,40 +176,34 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
     df["elapsed_min"] = (df["time"] - df["time"].min()).dt.total_seconds() / 60.0
 
     # 5. gaps -----------------------------------------------------------------------------------
-    # A "part" column (written by join_parts / merge of several recordings) declares where the
-    # recording was stopped on purpose: the hole between two parts is a PAUSE, not lost data.
-    if "part" in df.columns:
-        df["part"] = df["part"].ffill().bfill().fillna(1).astype(int)
-    else:
-        df["part"] = 1
+    df["part"] = (df["part"].ffill().bfill().fillna(1).astype(int) if "part" in df.columns else 1)
     dt = df["time"].diff().dt.total_seconds()
     new_part = df["part"].diff().fillna(0) != 0
     gap_rows = df.index[dt > opt.gap_s]
+    prev_part = df["part"].shift(1)
     gaps = pd.DataFrame({
         "start": df["time"].shift(1).loc[gap_rows].values,
         "end": df["time"].loc[gap_rows].values,
         "seconds": dt.loc[gap_rows].values,
-        "kind": np.where(new_part.loc[gap_rows],
-                         [f"pause between part {int(a)} and {int(b)} (not recording)"
-                          for a, b in zip(df["part"].shift(1).loc[gap_rows].fillna(0), df["part"].loc[gap_rows])],
-                         "missing data"),
+        "kind": [f"pause between part {int(prev_part[i])} and {int(df['part'][i])} (not recording)"
+                 if new_part[i] else "missing data" for i in gap_rows],
     })
     lost = 0
     if "seq" in df.columns:
         dseq = df.groupby(["segment", "part"])["seq"].diff()
         lost = int((dseq[dseq > 1] - 1).sum())
-    n_lost = int((gaps["kind"] == "missing data").sum())
+    n_missing = int((gaps["kind"] == "missing data").sum())
     res.gaps = gaps
     res.meta["lost_packets"] = lost
-    res.meta["gaps"] = n_lost
+    res.meta["gaps"] = n_missing
     res.meta["parts"] = int(df["part"].nunique())
     res.meta["pause_s"] = float(gaps.loc[gaps["kind"] != "missing data", "seconds"].sum())
-    res.log.append({"step": "gaps", "values_affected": n_lost,
+    res.log.append({"step": "gaps", "values_affected": n_missing,
                     "detail": f"time holes > {opt.gap_s:g} s ({lost} packets lost); lines are broken there"})
     if res.meta["parts"] > 1:
         res.log.append({"step": "parts", "values_affected": res.meta["parts"],
                         "detail": f"{res.meta['parts']} recordings joined; {res.meta['pause_s'] / 60:.1f} min of "
-                                  "pause between them are shown as pauses, not as lost data"})
+                                  "pause between them shown as pauses, not as lost data"})
 
     # 6. physical ranges ------------------------------------------------------------------------
     for c, spec in COLUMNS.items():
@@ -279,7 +274,7 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         sp = (df["speed_kmh"] / 3.6).rolling(3, center=True, min_periods=2).mean()
         sec = (df["time"] - df["time"].min()).dt.total_seconds()
         df["long_accel_ms2"] = (sp.diff() / sec.diff()).where(consecutive)
-        if "gz" in df.columns:   # centripetal a = v * yaw rate (assumes the IMU Z axis is vertical)
+        if "gz" in df.columns:   # centripetal a = v * yaw rate; replaced in _imu_mount by the real vertical gyro
             df["lat_accel_ms2"] = df["speed_kmh"] / 3.6 * np.radians(df["gz"])
     rms_cols = [f"{a}_rms" for a in AXES if f"{a}_rms" in df.columns]
     if len(rms_cols) == 3:
@@ -298,6 +293,15 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         # only the bending of the support (+ road slope)
         k = 1.0 if opt.imu_x_forward else -1.0
         df["pitch_static_deg"] = df["pitch_deg"] + k * np.degrees(np.arctan(df["long_accel_ms2"] / 9.80665))
+    if "batt_v" in df.columns and "batt_a" in df.columns:
+        df["batt_w"] = df["batt_v"] * df["batt_a"]
+        df["energy_wh"] = (df["batt_w"] * dt.where(consecutive) / 3600.0).fillna(0).cumsum()
+
+    # 10. IMU mounting / tilt ----------------------------------------------------------------------
+    _imu_mount(df, res)
+
+    # 11. pitot check ------------------------------------------------------------------------------
+    _pitot_check(df, res, opt)
 
     # meta -------------------------------------------------------------------------------------
     res.df = df
@@ -305,7 +309,7 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
         res.meta["start"] = df["time"].iloc[0]
         res.meta["end"] = df["time"].iloc[-1]
         span = df.groupby("part")["time"].agg(["min", "max"])
-        dur = float((span["max"] - span["min"]).dt.total_seconds().sum())       # recording time only
+        dur = float((span["max"] - span["min"]).dt.total_seconds().sum())      # recording time only
         res.meta["duration_s"] = dur
         res.meta["span_s"] = (df["time"].iloc[-1] - df["time"].iloc[0]).total_seconds()
         res.meta["rows_clean"] = len(df)
@@ -316,7 +320,7 @@ def clean_session(raw: pd.DataFrame, opt: CleanOptions | None = None, name: str 
 def _fix_gps_leap_steps(utc_t: pd.Series, df: pd.DataFrame, res: CleanResult) -> pd.Series:
     """A u-blox GPS after a cold start uses a default GPS-UTC leap-second count and corrects it
     when it receives the UTC parameters (up to 12.5 min later): its time jumps by whole seconds
-    while the Teensy clock (t_us) runs on smoothly. Rows BEFORE such a jump are moved by the jump,
+    while the Teensy clock (t_us) runs on smoothly. Rows BEFORE such a jump are moved by the jump
     so the time axis is continuous again. Only whole-second steps are touched."""
     t_s = (utc_t - pd.Timestamp("1970-01-01")).dt.total_seconds()
     off = t_s - df["t_us"] / 1e6
@@ -334,6 +338,102 @@ def _fix_gps_leap_steps(utc_t: pd.Series, df: pd.DataFrame, res: CleanResult) ->
                             "detail": f"GPS leap-second update ({round(d):+d} s): earlier timestamps shifted "
                                       "so the clock stays continuous with the Teensy clock"})
     return pd.to_datetime(t_s, unit="s") if fixed else utc_t
+
+
+def _fit_gain(y: pd.Series, x: pd.Series) -> tuple[float, float]:
+    """least-squares gain k (y ~ k x + c) and correlation; (0, 0) without enough data"""
+    d = pd.concat([y, x], axis=1).dropna()
+    if len(d) < 30 or d.iloc[:, 1].std() == 0:
+        return 0.0, 0.0
+    r = float(d.corr().iloc[0, 1])
+    k = float(np.cov(d.iloc[:, 0], d.iloc[:, 1])[0, 1] / d.iloc[:, 1].var())
+    return k, r
+
+
+def _imu_mount(df: pd.DataFrame, res: CleanResult) -> None:
+    """Find how the accelerometer is mounted from the data itself:
+       vertical = axis that carries gravity, forward = horizontal axis that follows the GPS
+       acceleration, lateral = the other one (checked against speed x yaw rate).
+    Then recompute the tilt of the box with the right axes and with the car's own acceleration
+    removed. The firmware's roll_deg assumes Z vertical: it is hidden when that is not true."""
+    acc = {a: f"{a}_mean" for a in AXES}
+    if not all(c in df.columns for c in acc.values()) or df[list(acc.values())].dropna().empty:
+        return
+    slow = df["speed_kmh"] < 2 if "speed_kmh" in df.columns else pd.Series(True, index=df.index)
+    base = df.loc[slow] if slow.sum() >= 10 else df
+    med = {a: float(base[c].median()) for a, c in acc.items()}
+    vert = max(med, key=lambda a: abs(med[a]))
+    if abs(med[vert]) < 7.0:                          # no axis carries ~1 g: cannot tell
+        return
+    hor = [a for a in AXES if a != vert]
+    v = df["speed_kmh"] / 3.6 if "speed_kmh" in df.columns else None
+    mount = {"vertical": vert[1].upper(), "vertical_sign": int(np.sign(med[vert]))}
+    fwd = lat = None
+    if v is not None and "long_accel_ms2" in df.columns:
+        fits = {a: _fit_gain(df[acc[a]], df["long_accel_ms2"]) for a in hor}
+        fwd = max(fits, key=lambda a: abs(fits[a][1]))
+        if abs(fits[fwd][1]) < 0.3:
+            fwd = None
+    if fwd is not None:
+        lat = [a for a in hor if a != fwd][0]
+        g_yaw = "g" + vert[1]
+        if g_yaw in df.columns:                       # centripetal acceleration from the vertical gyro
+            df["lat_accel_ms2"] = v * np.radians(df[g_yaw]) * mount["vertical_sign"]
+        k_f, r_f = _fit_gain(df[acc[fwd]], df["long_accel_ms2"])
+        k_l, r_l = _fit_gain(df[acc[lat]], df["lat_accel_ms2"]) if "lat_accel_ms2" in df.columns else (0.0, 0.0)
+        if abs(r_l) < 0.3:
+            k_l = 0.0
+        g_abs = df[acc[vert]].abs()
+        a_f = (df[acc[fwd]] - k_f * df["long_accel_ms2"].fillna(0)) * np.sign(k_f)    # + = front of the box up
+        a_l = df[acc[lat]] - k_l * df["lat_accel_ms2"].fillna(0)
+        tf = np.degrees(np.arctan2(a_f, g_abs))
+        tl = np.degrees(np.arctan2(a_l, g_abs))
+        df["tilt_fwd_deg"] = tf - tf[slow].median() if slow.sum() >= 10 else tf - tf.median()
+        df["tilt_side_deg"] = tl - tl[slow].median() if slow.sum() >= 10 else tl - tl.median()
+        mount.update(forward=fwd[1].upper(), forward_sign=int(np.sign(k_f)), lateral=lat[1].upper(),
+                     corr_forward=round(r_f, 2), corr_lateral=round(r_l, 2))
+        res.log.append({"step": "imu mounting", "values_affected": int(df["tilt_fwd_deg"].notna().sum()),
+                        "detail": f"accelerometer mounted with {vert[1].upper()} vertical, "
+                                  f"{'-' if k_f < 0 else '+'}{fwd[1].upper()} forward (r={r_f:.2f} with GPS "
+                                  f"acceleration), {lat[1].upper()} lateral; tilt recomputed with these axes and "
+                                  "the car's acceleration removed (tilt_fwd_deg, tilt_side_deg)"})
+    res.meta["imu_mount"] = mount
+    if vert != "az" and "roll_deg" in df.columns:
+        n = int(df["roll_deg"].notna().sum())
+        df["roll_deg"] = np.nan
+        res.log.append({"step": "imu mounting", "values_affected": n,
+                        "detail": f"firmware roll_deg assumes Z vertical but {vert[1].upper()} is vertical: "
+                                  "it is meaningless and was hidden (use tilt_side_deg)"})
+        if "pitch_static_deg" in df.columns and "tilt_fwd_deg" in df.columns:
+            df["pitch_static_deg"] = np.nan
+
+
+def _pitot_check(df: pd.DataFrame, res: CleanResult, opt: CleanOptions) -> None:
+    """A pitot that sees the air must read about 0.5 rho v^2 (wind changes it, but not by 10x).
+    Above 40 km/h the median ratio dp / q_GPS tells if the tube was in the flow."""
+    if not {"dp_pa", "q_gps_pa", "speed_kmh"}.issubset(df.columns):
+        return
+    d = df.loc[df["speed_kmh"] > 40, ["dp_pa", "q_gps_pa"]].dropna()
+    if len(d) < 30:
+        return
+    ratio = float((d["dp_pa"] / d["q_gps_pa"]).median())
+    corr = float(d.corr().iloc[0, 1])
+    ok = ratio >= opt.pitot_min_ratio and corr >= 0.3
+    res.meta["pitot"] = {"valid": ok, "ratio": round(ratio, 3), "corr": round(corr, 2), "n": len(d)}
+    detail = (f"pitot reads {100 * ratio:.0f}% of 0.5 rho v_GPS^2 above 40 km/h (r={corr:.2f}, "
+              f"{len(d)} s): ")
+    if ok:
+        res.log.append({"step": "pitot check", "values_affected": 0, "detail": detail + "OK"})
+        return
+    n = 0
+    if opt.hide_invalid_airspeed:
+        for c in ("airspeed_ms", "airspeed_kmh", "wind_kmh"):
+            if c in df.columns:
+                n += int(df[c].notna().sum())
+                df[c] = np.nan
+    res.log.append({"step": "pitot check", "values_affected": n,
+                    "detail": detail + "the tube did not see the airflow, airspeed and wind hidden "
+                                       "(dp_pa kept as measured)"})
 
 
 def load_and_clean(source, opt: CleanOptions | None = None, name: str = "") -> CleanResult:
